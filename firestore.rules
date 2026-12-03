@@ -1,0 +1,163 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedOwner(userId) {
+      return isSignedIn() &&
+        request.auth.uid == userId &&
+        request.auth.token.email_verified == true;
+    }
+
+    function isValidAutoTracker(autoTracker) {
+      return autoTracker is map &&
+        autoTracker.keys().hasAll(['enabled', 'scheduleTime', 'enabledSinceISO']) &&
+        autoTracker.keys().hasOnly(['enabled', 'scheduleTime', 'enabledSinceISO']) &&
+        autoTracker.enabled is bool &&
+        autoTracker.scheduleTime is string &&
+        autoTracker.scheduleTime.size() == 5 &&
+        autoTracker.scheduleTime.matches('^([01][0-9]|2[0-3]):([0-5][0-9])$') &&
+        autoTracker.enabledSinceISO is string &&
+        autoTracker.enabledSinceISO.size() <= 40;
+    }
+
+    function isValidCongratsEmail(congratsEmail) {
+      return congratsEmail is map &&
+        congratsEmail.keys().hasAll(['enabled', 'optedOut', 'recipientEmail', 'lastSentDateKey']) &&
+        congratsEmail.keys().hasOnly(['enabled', 'optedOut', 'recipientEmail', 'lastSentDateKey']) &&
+        congratsEmail.enabled is bool &&
+        congratsEmail.optedOut is bool &&
+        congratsEmail.recipientEmail is string &&
+        congratsEmail.recipientEmail.size() <= 254 &&
+        congratsEmail.lastSentDateKey is string &&
+        congratsEmail.lastSentDateKey.size() <= 16;
+    }
+
+    function isValidUserRecoveryDoc(data, userId) {
+      return data.keys().hasAll([
+          'uid',
+          'theme',
+          'activeTrackerId',
+          'profileName',
+          'avatarDataUrl',
+          'autoTracker',
+          'congratsEmail',
+          'trackers',
+          'streakHistory',
+          'customNotes',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'uid',
+          'theme',
+          'activeTrackerId',
+          'profileName',
+          'avatarDataUrl',
+          'autoTracker',
+          'congratsEmail',
+          'trackers',
+          'streakHistory',
+          'customNotes',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        isValidId(data.uid) &&
+        data.uid == request.auth.uid &&
+        data.uid == userId &&
+        data.theme is string &&
+        data.theme.size() <= 16 &&
+        data.theme in ['dark', 'light'] &&
+        data.activeTrackerId is string &&
+        data.activeTrackerId.size() <= 128 &&
+        data.profileName is string &&
+        data.profileName.size() <= 32 &&
+        data.avatarDataUrl is string &&
+        data.avatarDataUrl.size() <= 150000 &&
+        isValidAutoTracker(data.autoTracker) &&
+        isValidCongratsEmail(data.congratsEmail) &&
+        data.trackers is list &&
+        data.trackers.size() <= 25 &&
+        (data.trackers.size() == 0 || (
+          data.trackers[0] is map &&
+          data.trackers[0].keys().hasOnly([
+            'id',
+            'name',
+            'startDateISO',
+            'checkIns',
+            'bestStreakRecorded',
+            'priorSoberDays',
+            'acknowledgedMilestone'
+          ])
+        )) &&
+        data.streakHistory is list &&
+        data.streakHistory.size() <= 200 &&
+        (data.streakHistory.size() == 0 || (
+          data.streakHistory[0] is map &&
+          data.streakHistory[0].keys().hasOnly([
+            'id',
+            'trackerId',
+            'trackerName',
+            'startDateISO',
+            'endDateISO',
+            'lengthDays',
+            'trigger',
+            'note'
+          ])
+        )) &&
+        data.customNotes is list &&
+        data.customNotes.size() <= 100 &&
+        (data.customNotes.size() == 0 || (data.customNotes[0] is string && data.customNotes[0].size() <= 240)) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    match /users/{userId} {
+      allow get: if isVerifiedOwner(userId) && isValidId(userId);
+      allow list: if false;
+      allow create: if isVerifiedOwner(userId) &&
+        isValidId(userId) &&
+        isValidUserRecoveryDoc(incoming(), userId) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isVerifiedOwner(userId) &&
+        isValidId(userId) &&
+        isValidUserRecoveryDoc(incoming(), userId) &&
+        incoming().uid == existing().uid &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'theme',
+          'activeTrackerId',
+          'profileName',
+          'avatarDataUrl',
+          'autoTracker',
+          'congratsEmail',
+          'trackers',
+          'streakHistory',
+          'customNotes',
+          'updatedAt'
+        ]);
+      allow delete: if isVerifiedOwner(userId) && isValidId(userId);
+    }
+  }
+}

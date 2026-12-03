@@ -24,8 +24,12 @@ import {
   syncBackendEmailSchedule,
 } from './utils/emailApi';
 import {
+  type SanitizedRecoveryPayload,
+  getCloudSyncSignature,
   initFirebaseAuth,
+  isQuotaOrBackoffError,
   loadRecoveryFromFirestore,
+  sanitizeRecoveryPayload,
   saveRecoveryToFirestore,
   signInWithGoogleAccount,
   signOutGoogleAccount,
@@ -59,10 +63,6 @@ function getInitialAcknowledgedMilestone(startDateISO: string, checkIns: string[
   return getHighestReachedMilestone(metrics.totalDays);
 }
 
-function getRecoverySignature(data: RecoveryData): string {
-  return JSON.stringify(data);
-}
-
 export default function App() {
   const [data, setData] = useState<RecoveryData>(() => loadRecoveryData());
   const [activeTab, setActiveTab] = useState<AppTab>('home');
@@ -84,6 +84,10 @@ export default function App() {
   dataRef.current = data;
   const cloudReadyUidRef = useRef<string | null>(null);
   const lastRemoteSigRef = useRef<string | null>(null);
+  const lastSyncedPayloadRef = useRef<SanitizedRecoveryPayload | null>(null);
+  const knownDocExistsRef = useRef<boolean>(false);
+  const firestoreBackoffUntilRef = useRef<number>(0);
+  const firestoreBackoffMsRef = useRef<number>(60_000);
 
   useEffect(() => {
     applyThemeToDocument(data.theme);
@@ -110,6 +114,11 @@ export default function App() {
 
       setAuthUser(user);
       cloudReadyUidRef.current = null;
+      knownDocExistsRef.current = false;
+      lastSyncedPayloadRef.current = null;
+      lastRemoteSigRef.current = null;
+      firestoreBackoffUntilRef.current = 0;
+      firestoreBackoffMsRef.current = 60_000;
 
       if (!user) {
         return;
@@ -117,7 +126,7 @@ export default function App() {
 
       void (async () => {
         try {
-          const [remoteData, idToken] = await Promise.all([
+          const [loadResult, idToken] = await Promise.all([
             loadRecoveryFromFirestore(user.uid),
             user.getIdToken(),
           ]);
@@ -128,7 +137,24 @@ export default function App() {
 
           const currentLocal = dataRef.current;
 
-          if (remoteData && remoteData.trackers.length > 0) {
+          if (loadResult.status === 'throttled') {
+            firestoreBackoffUntilRef.current = Date.now() + firestoreBackoffMsRef.current;
+            const mergedLocal: RecoveryData = {
+              ...currentLocal,
+              congratsEmail: {
+                ...currentLocal.congratsEmail,
+                recipientEmail:
+                  currentLocal.congratsEmail.recipientEmail || user.email || '',
+                lastSentDateKey:
+                  backendStatus.lastSentDateKey ||
+                  currentLocal.congratsEmail.lastSentDateKey,
+              },
+            };
+            lastRemoteSigRef.current = getCloudSyncSignature(mergedLocal);
+            setData(mergedLocal);
+          } else if (loadResult.data && loadResult.data.trackers.length > 0) {
+            knownDocExistsRef.current = true;
+            const remoteData = loadResult.data;
             const mergedLastSent =
               backendStatus.lastSentDateKey &&
               (!remoteData.congratsEmail.lastSentDateKey ||
@@ -138,6 +164,11 @@ export default function App() {
 
             const hydrated: RecoveryData = {
               ...remoteData,
+              activeTrackerId:
+                currentLocal.activeTrackerId &&
+                remoteData.trackers.some((t) => t.id === currentLocal.activeTrackerId)
+                  ? currentLocal.activeTrackerId
+                  : remoteData.activeTrackerId,
               congratsEmail: {
                 ...remoteData.congratsEmail,
                 recipientEmail:
@@ -145,7 +176,8 @@ export default function App() {
                 lastSentDateKey: mergedLastSent,
               },
             };
-            lastRemoteSigRef.current = getRecoverySignature(hydrated);
+            lastSyncedPayloadRef.current = sanitizeRecoveryPayload(remoteData);
+            lastRemoteSigRef.current = getCloudSyncSignature(hydrated);
             setData(hydrated);
           } else {
             const mergedLocal: RecoveryData = {
@@ -159,9 +191,18 @@ export default function App() {
                   currentLocal.congratsEmail.lastSentDateKey,
               },
             };
-            lastRemoteSigRef.current = getRecoverySignature(mergedLocal);
+            lastRemoteSigRef.current = getCloudSyncSignature(mergedLocal);
             setData(mergedLocal);
-            await saveRecoveryToFirestore(user.uid, mergedLocal);
+            const saved = await saveRecoveryToFirestore(
+              user.uid,
+              mergedLocal,
+              null,
+              false
+            );
+            if (saved) {
+              knownDocExistsRef.current = true;
+              lastSyncedPayloadRef.current = saved;
+            }
           }
 
           if (cancelled) return;
@@ -170,19 +211,33 @@ export default function App() {
           unsubscribeSnapshot = subscribeRecoveryFromFirestore(
             user.uid,
             (snapshotData) => {
-              const sig = getRecoverySignature(snapshotData);
+              knownDocExistsRef.current = true;
+              const sig = getCloudSyncSignature(snapshotData);
               if (
                 sig === lastRemoteSigRef.current ||
-                sig === getRecoverySignature(dataRef.current)
+                sig === getCloudSyncSignature(dataRef.current)
               ) {
+                lastSyncedPayloadRef.current = sanitizeRecoveryPayload(snapshotData);
                 return;
               }
+              lastSyncedPayloadRef.current = sanitizeRecoveryPayload(snapshotData);
               lastRemoteSigRef.current = sig;
-              setData(snapshotData);
+              setData((prev) => ({
+                ...snapshotData,
+                activeTrackerId:
+                  prev.activeTrackerId &&
+                  snapshotData.trackers.some((t) => t.id === prev.activeTrackerId)
+                    ? prev.activeTrackerId
+                    : snapshotData.activeTrackerId,
+              }));
             }
           );
         } catch (err) {
-          console.error('Could not initialize cloud sync:', err);
+          if (isQuotaOrBackoffError(err)) {
+            firestoreBackoffUntilRef.current = Date.now() + firestoreBackoffMsRef.current;
+          } else {
+            console.error('Could not initialize cloud sync:', err);
+          }
           cloudReadyUidRef.current = user.uid;
         }
       })();
@@ -197,25 +252,66 @@ export default function App() {
     };
   }, []);
 
-  // Sync changes to Firestore & backend Resend scheduler when signed in
+  // Sync email schedule quickly to local Express backend
   useEffect(() => {
     if (!authUser || cloudReadyUidRef.current !== authUser.uid) return;
 
-    const currentSig = getRecoverySignature(data);
     const timer = window.setTimeout(() => {
       void (async () => {
         try {
-          if (currentSig !== lastRemoteSigRef.current) {
-            lastRemoteSigRef.current = currentSig;
-            await saveRecoveryToFirestore(authUser.uid, data);
-          }
           const idToken = await authUser.getIdToken();
           await syncBackendEmailSchedule(idToken, data);
-        } catch (err) {
-          console.error('Sync update paused:', err);
+        } catch {
+          // Ignore transient backend sync pauses
         }
       })();
     }, 450);
+
+    return () => window.clearTimeout(timer);
+  }, [authUser, data]);
+
+  // Sync meaningful state changes to Firestore with a 2s debounce and quota backoff
+  useEffect(() => {
+    if (!authUser || cloudReadyUidRef.current !== authUser.uid) return;
+
+    const currentSig = getCloudSyncSignature(data);
+    if (currentSig === lastRemoteSigRef.current) return;
+
+    const now = Date.now();
+    const waitMs = Math.max(2000, firestoreBackoffUntilRef.current - now);
+
+    const timer = window.setTimeout(() => {
+      void (async () => {
+        if (Date.now() < firestoreBackoffUntilRef.current) return;
+        const latestData = dataRef.current;
+        const latestSig = getCloudSyncSignature(latestData);
+        if (latestSig === lastRemoteSigRef.current) return;
+
+        try {
+          const saved = await saveRecoveryToFirestore(
+            authUser.uid,
+            latestData,
+            lastSyncedPayloadRef.current,
+            knownDocExistsRef.current
+          );
+          if (saved) {
+            knownDocExistsRef.current = true;
+            lastSyncedPayloadRef.current = saved;
+            lastRemoteSigRef.current = latestSig;
+          }
+          firestoreBackoffUntilRef.current = 0;
+          firestoreBackoffMsRef.current = 60_000;
+        } catch (err) {
+          if (isQuotaOrBackoffError(err)) {
+            const delay = firestoreBackoffMsRef.current;
+            firestoreBackoffUntilRef.current = Date.now() + delay;
+            firestoreBackoffMsRef.current = Math.min(delay * 2, 300_000);
+          } else {
+            console.error('Sync update paused:', err);
+          }
+        }
+      })();
+    }, waitMs);
 
     return () => window.clearTimeout(timer);
   }, [authUser, data]);

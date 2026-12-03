@@ -9,7 +9,6 @@ import {
 import {
   doc,
   getDoc,
-  getDocFromServer,
   getFirestore,
   onSnapshot,
   serverTimestamp,
@@ -20,8 +19,8 @@ import firebaseConfig from '../../firebase-applet-config.json';
 import type { RecoveryData, ThemeMode } from '../types/recovery';
 
 const app = getApps().length > 0 ? getApp() : initializeApp(firebaseConfig);
-export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
-export const auth = getAuth(app);
+const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
+const auth = getAuth(app);
 
 const googleProvider = new GoogleAuthProvider();
 
@@ -51,6 +50,20 @@ export interface FirestoreErrorInfo {
   };
 }
 
+export function isQuotaOrBackoffError(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : String(error);
+  const code =
+    typeof error === 'object' && error !== null && 'code' in error
+      ? String((error as { code?: unknown }).code)
+      : '';
+  return (
+    code === 'resource-exhausted' ||
+    code === 'unavailable' ||
+    message.includes('resource-exhausted') ||
+    message.includes('exceeded their maximum bandwidth')
+  );
+}
+
 export function handleFirestoreError(
   error: unknown,
   operationType: OperationType,
@@ -77,17 +90,6 @@ export function handleFirestoreError(
   throw new Error(JSON.stringify(errInfo));
 }
 
-async function testConnection(): Promise<void> {
-  try {
-    await getDocFromServer(doc(db, 'test', 'connection'));
-  } catch (error) {
-    if (error instanceof Error && error.message.includes('the client is offline')) {
-      console.error('Please check your Firebase configuration.');
-    }
-  }
-}
-void testConnection();
-
 export function initFirebaseAuth(onUserChange: (user: User | null) => void) {
   return onAuthStateChanged(auth, (user) => {
     onUserChange(user);
@@ -103,7 +105,9 @@ export async function signOutGoogleAccount(): Promise<void> {
   await auth.signOut();
 }
 
-function sanitizeRecoveryPayload(data: RecoveryData) {
+export type SanitizedRecoveryPayload = ReturnType<typeof sanitizeRecoveryPayload>;
+
+export function sanitizeRecoveryPayload(data: RecoveryData) {
   const scheduleTime = /^([01]\d|2[0-3]):([0-5]\d)$/.test(
     data.autoTracker.scheduleTime
   )
@@ -157,6 +161,12 @@ function sanitizeRecoveryPayload(data: RecoveryData) {
   };
 }
 
+export function getCloudSyncSignature(data: RecoveryData): string {
+  const sanitized = sanitizeRecoveryPayload(data);
+  const { activeTrackerId: _ignored, ...rest } = sanitized;
+  return JSON.stringify(rest);
+}
+
 function docToRecoveryData(raw: Record<string, unknown>): RecoveryData | null {
   if (!raw || typeof raw !== 'object') return null;
   const auto = (raw.autoTracker ?? {}) as Record<string, unknown>;
@@ -186,7 +196,7 @@ function docToRecoveryData(raw: Record<string, unknown>): RecoveryData | null {
       acknowledgedMilestone:
         typeof t.acknowledgedMilestone === 'number'
           ? t.acknowledgedMilestone
-          : undefined,
+          : 0,
     }))
     .filter((t) => t.id.length > 0);
 
@@ -241,43 +251,104 @@ function docToRecoveryData(raw: Record<string, unknown>): RecoveryData | null {
   };
 }
 
+export type FirestoreLoadResult =
+  | { status: 'ok'; data: RecoveryData | null }
+  | { status: 'throttled' };
+
 export async function loadRecoveryFromFirestore(
   uid: string
-): Promise<RecoveryData | null> {
+): Promise<FirestoreLoadResult> {
   const path = `users/${uid}`;
   try {
     const snap = await getDoc(doc(db, 'users', uid));
-    if (!snap.exists()) return null;
-    return docToRecoveryData(snap.data() as Record<string, unknown>);
+    if (!snap.exists()) return { status: 'ok', data: null };
+    return {
+      status: 'ok',
+      data: docToRecoveryData(snap.data() as Record<string, unknown>),
+    };
   } catch (error) {
+    if (isQuotaOrBackoffError(error)) {
+      return { status: 'throttled' };
+    }
     handleFirestoreError(error, OperationType.GET, path);
   }
 }
 
+function buildPayloadDiff(
+  nextPayload: SanitizedRecoveryPayload,
+  prevPayload: SanitizedRecoveryPayload
+): Record<string, unknown> {
+  const diff: Record<string, unknown> = {};
+  const keys: (keyof SanitizedRecoveryPayload)[] = [
+    'theme',
+    'profileName',
+    'avatarDataUrl',
+    'autoTracker',
+    'congratsEmail',
+    'trackers',
+    'streakHistory',
+    'customNotes',
+  ];
+
+  for (const key of keys) {
+    if (JSON.stringify(nextPayload[key]) !== JSON.stringify(prevPayload[key])) {
+      diff[key] = nextPayload[key];
+    }
+  }
+
+  return diff;
+}
+
 export async function saveRecoveryToFirestore(
   uid: string,
-  data: RecoveryData
-): Promise<void> {
+  data: RecoveryData,
+  previousPayload: SanitizedRecoveryPayload | null,
+  knownDocExists: boolean
+): Promise<SanitizedRecoveryPayload | null> {
   const path = `users/${uid}`;
   const docRef = doc(db, 'users', uid);
   const sanitized = sanitizeRecoveryPayload(data);
 
   try {
-    const existingSnap = await getDoc(docRef);
-    if (!existingSnap.exists()) {
-      await setDoc(docRef, {
-        uid,
-        ...sanitized,
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
-    } else {
-      await updateDoc(docRef, {
-        ...sanitized,
-        updatedAt: serverTimestamp(),
-      });
+    if (!knownDocExists) {
+      const existingSnap = await getDoc(docRef);
+      if (!existingSnap.exists()) {
+        await setDoc(docRef, {
+          uid,
+          ...sanitized,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+        return sanitized;
+      }
     }
+
+    const diff = previousPayload ? buildPayloadDiff(sanitized, previousPayload) : null;
+    if (diff && Object.keys(diff).length === 0) {
+      return sanitized;
+    }
+
+    const updateFields = diff ?? {
+      theme: sanitized.theme,
+      activeTrackerId: sanitized.activeTrackerId,
+      profileName: sanitized.profileName,
+      avatarDataUrl: sanitized.avatarDataUrl,
+      autoTracker: sanitized.autoTracker,
+      congratsEmail: sanitized.congratsEmail,
+      trackers: sanitized.trackers,
+      streakHistory: sanitized.streakHistory,
+      customNotes: sanitized.customNotes,
+    };
+
+    await updateDoc(docRef, {
+      ...updateFields,
+      updatedAt: serverTimestamp(),
+    });
+    return sanitized;
   } catch (error) {
+    if (isQuotaOrBackoffError(error)) {
+      throw error;
+    }
     handleFirestoreError(error, OperationType.WRITE, path);
   }
 }
@@ -286,7 +357,6 @@ export function subscribeRecoveryFromFirestore(
   uid: string,
   onData: (data: RecoveryData) => void
 ) {
-  const path = `users/${uid}`;
   const docRef = doc(db, 'users', uid);
   return onSnapshot(
     docRef,
@@ -298,7 +368,10 @@ export function subscribeRecoveryFromFirestore(
       }
     },
     (error) => {
-      handleFirestoreError(error, OperationType.GET, path);
+      if (isQuotaOrBackoffError(error)) {
+        return;
+      }
+      console.warn('Cloud sync listener paused:', error.message);
     }
   );
 }

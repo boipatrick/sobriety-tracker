@@ -189,6 +189,92 @@ function buildCongratsEmailContent(
   return { subject, text, dateKey: local.dateKey };
 }
 
+const SLIP_ENCOURAGEMENT_LINES = [
+  'A slip is a moment of data, not a verdict on your character. Breathe, forgive yourself, and protect the next hour.',
+  'Everything you practiced before today is still yours. One stumble does not erase the road behind you.',
+  'Honesty with yourself is how real change survives rough days. Put yesterday down and keep going gently.',
+  'You do not have to win the whole month tonight—just take care of the next small right choice.',
+  'Progress is rarely a straight line. Treat yourself with the patience you would offer a close friend.',
+];
+
+function buildSlipEncouragementContent(params: {
+  userName: string;
+  trackerName: string;
+  previousStreakDays: number;
+  totalPriorSoberDays: number;
+  trigger?: string;
+  note?: string;
+  otherTrackers: SyncedTracker[];
+  customNotes: string[];
+  timezoneOffsetMinutes: number;
+  autoTrackerEnabled: boolean;
+}) {
+  const nowUtc = new Date();
+  const local = getUserLocalParts(nowUtc, params.timezoneOffsetMinutes);
+  const greetingName = params.userName.trim()
+    ? `Hi ${params.userName.trim()},`
+    : 'Hi,';
+
+  const prevWord = params.previousStreakDays === 1 ? 'day' : 'days';
+  const totalWord = params.totalPriorSoberDays === 1 ? 'day' : 'days';
+
+  const opener =
+    params.previousStreakDays > 0
+      ? `A slip does not erase the ${params.previousStreakDays} ${prevWord} you built on ${params.trackerName}. Every clear day you lived is permanently yours (${params.totalPriorSoberDays} total clear ${totalWord} saved in your history).`
+      : `Thank you for being honest with yourself about ${params.trackerName}. Logging it and starting fresh takes real courage.`;
+
+  const dayIndex = Math.abs(
+    Math.floor(Date.UTC(local.year, local.month, local.day) / 86_400_000)
+  );
+  const slipLine =
+    SLIP_ENCOURAGEMENT_LINES[dayIndex % SLIP_ENCOURAGEMENT_LINES.length];
+  const dailyNote = getDailyNoteForLocalParts(
+    local.year,
+    local.month,
+    local.day,
+    params.customNotes
+  );
+
+  const otherLines = params.otherTrackers.map((t) => {
+    const days = getTrackerDayCount(
+      t,
+      nowUtc,
+      params.timezoneOffsetMinutes,
+      params.autoTrackerEnabled
+    );
+    const word = days === 1 ? 'day' : 'days';
+    return `- ${t.name}: ${days} ${word} still going`;
+  });
+
+  const reflectionLines: string[] = [];
+  if (params.trigger) {
+    reflectionLines.push(`What came up: ${params.trigger}`);
+  }
+  if (params.note) {
+    reflectionLines.push(`Your note to yourself: "${params.note}"`);
+  }
+
+  const subject = `Daymark: Keep going — starting fresh on ${params.trackerName}`;
+  const text = [
+    greetingName,
+    '',
+    opener,
+    '',
+    slipLine,
+    '',
+    ...(reflectionLines.length > 0 ? [...reflectionLines, ''] : []),
+    ...(otherLines.length > 0
+      ? ['Your other streaks remain intact:', ...otherLines, '']
+      : []),
+    `Today's note: "${dailyNote}"`,
+    '',
+    'Be gentle with yourself today. One hour at a time.',
+    '— Daymark',
+  ].join('\n');
+
+  return { subject, text };
+}
+
 function readSchedules(): Record<string, SyncedScheduleRecord> {
   try {
     if (!fs.existsSync(SCHEDULES_FILE)) return {};
@@ -565,6 +651,89 @@ async function startServer() {
           id: result.id,
           sentDateKey: emailContent.dateKey,
         });
+      } catch (err) {
+        const message =
+          err instanceof Error ? err.message : 'Could not send email via Resend.';
+        res.status(502).json({ error: message });
+      }
+    }
+  );
+
+  app.post(
+    '/api/email/send-slip-encouragement',
+    requireFirebaseAuth,
+    async (req: AuthenticatedRequest, res) => {
+      const uid = req.user?.uid;
+      if (!uid) {
+        res.status(401).json({ error: 'Unauthorized' });
+        return;
+      }
+
+      const body = (req.body ?? {}) as Record<string, unknown>;
+      const recipientEmail =
+        typeof body.recipientEmail === 'string'
+          ? body.recipientEmail.trim().slice(0, 254)
+          : '';
+
+      if (!isValidEmail(recipientEmail)) {
+        res.status(400).json({ error: 'Please enter a valid recipient email address.' });
+        return;
+      }
+
+      const trackerName =
+        typeof body.trackerName === 'string' && body.trackerName.trim()
+          ? body.trackerName.trim().slice(0, 80)
+          : 'Recovery';
+
+      const previousStreakDays =
+        typeof body.previousStreakDays === 'number' &&
+        Number.isFinite(body.previousStreakDays)
+          ? Math.max(0, Math.floor(body.previousStreakDays))
+          : 0;
+
+      const totalPriorSoberDays =
+        typeof body.totalPriorSoberDays === 'number' &&
+        Number.isFinite(body.totalPriorSoberDays)
+          ? Math.max(previousStreakDays, Math.floor(body.totalPriorSoberDays))
+          : previousStreakDays;
+
+      const timezoneOffsetMinutes =
+        typeof body.timezoneOffsetMinutes === 'number' &&
+        Number.isFinite(body.timezoneOffsetMinutes)
+          ? Math.max(-840, Math.min(840, Math.trunc(body.timezoneOffsetMinutes)))
+          : 0;
+
+      const trigger =
+        typeof body.trigger === 'string' && body.trigger.trim()
+          ? body.trigger.trim().slice(0, 60)
+          : undefined;
+
+      const note =
+        typeof body.note === 'string' && body.note.trim()
+          ? body.note.trim().slice(0, 300)
+          : undefined;
+
+      const emailContent = buildSlipEncouragementContent({
+        userName:
+          typeof body.userName === 'string' ? body.userName.trim().slice(0, 32) : '',
+        trackerName,
+        previousStreakDays,
+        totalPriorSoberDays,
+        trigger,
+        note,
+        otherTrackers: sanitizeTrackers(body.otherTrackers),
+        customNotes: sanitizeNotes(body.customNotes),
+        timezoneOffsetMinutes,
+        autoTrackerEnabled: Boolean(body.autoTrackerEnabled),
+      });
+
+      try {
+        const result = await sendViaResend({
+          to: recipientEmail,
+          subject: emailContent.subject,
+          text: emailContent.text,
+        });
+        res.json({ ok: true, id: result.id });
       } catch (err) {
         const message =
           err instanceof Error ? err.message : 'Could not send email via Resend.';

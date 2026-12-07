@@ -18,6 +18,7 @@ export interface SlipSubmission {
 interface SlipScreenProps {
   trackers: QuitTracker[];
   initialTrackerId: string;
+  willSendEncouragementEmail?: boolean;
   onSubmit: (submission: SlipSubmission) => void;
   onCancel: () => void;
 }
@@ -25,6 +26,7 @@ interface SlipScreenProps {
 export const SlipScreen: React.FC<SlipScreenProps> = ({
   trackers,
   initialTrackerId,
+  willSendEncouragementEmail = false,
   onSubmit,
   onCancel,
 }) => {
@@ -205,6 +207,12 @@ export const SlipScreen: React.FC<SlipScreenProps> = ({
               </label>
             </div>
           </div>
+
+          {willSendEncouragementEmail && (
+            <p className="text-xs leading-relaxed text-neutral-500 dark:text-neutral-400">
+              We&apos;ll send a quiet encouragement note to your inbox to help you keep going.
+            </p>
+          )}
 
           <div className="flex flex-col-reverse gap-3 pt-2 sm:flex-row sm:justify-end">
             <button

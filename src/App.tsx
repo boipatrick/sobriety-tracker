@@ -21,6 +21,7 @@ import {
   fetchEmailServiceStatus,
   isValidEmail,
   sendResendCongratsNow,
+  sendSlipEncouragementEmail,
   syncBackendEmailSchedule,
 } from './utils/emailApi';
 import {
@@ -593,11 +594,10 @@ export default function App() {
   }: SlipSubmission) => {
     const now = new Date();
     const todayKey = getLocalDateKey(now);
+    const currentSnapshot = dataRef.current;
+    const target = currentSnapshot.trackers.find((t) => t.id === trackerId);
 
-    setData((prev) => {
-      const target = prev.trackers.find((t) => t.id === trackerId);
-      if (!target) return prev;
-
+    if (target) {
       const wasCheckedToday = target.checkIns.includes(todayKey);
       const prevMetrics = calculateSobrietyMetrics(
         target.startDateISO,
@@ -605,6 +605,14 @@ export default function App() {
         wasCheckedToday
       );
       const lengthDays = prevMetrics.totalDays;
+      const totalPriorSoberDays = (target.priorSoberDays ?? 0) + lengthDays;
+      const otherTrackers = currentSnapshot.trackers.filter(
+        (t) => t.id !== trackerId
+      );
+      const recipientEmail =
+        currentSnapshot.congratsEmail.recipientEmail.trim() ||
+        authUser?.email ||
+        '';
 
       const historyEntry: PastStreak = {
         id: createTrackerId(),
@@ -619,7 +627,7 @@ export default function App() {
 
       const nextAcknowledged = getInitialAcknowledgedMilestone(newStartDateISO, []);
 
-      return {
+      setData((prev) => ({
         ...prev,
         activeTrackerId: target.id,
         streakHistory: [...prev.streakHistory, historyEntry],
@@ -630,13 +638,38 @@ export default function App() {
                 startDateISO: newStartDateISO,
                 checkIns: [],
                 bestStreakRecorded: Math.max(t.bestStreakRecorded ?? 0, lengthDays),
-                priorSoberDays: (t.priorSoberDays ?? 0) + lengthDays,
+                priorSoberDays: totalPriorSoberDays,
                 acknowledgedMilestone: nextAcknowledged,
               }
             : t
         ),
-      };
-    });
+      }));
+
+      if (
+        authUser &&
+        resendConfigured &&
+        !currentSnapshot.congratsEmail.optedOut &&
+        isValidEmail(recipientEmail)
+      ) {
+        void authUser
+          .getIdToken()
+          .then((idToken) =>
+            sendSlipEncouragementEmail(idToken, {
+              recipientEmail,
+              data: currentSnapshot,
+              trackerName: target.name,
+              previousStreakDays: lengthDays,
+              totalPriorSoberDays,
+              trigger,
+              note,
+              otherTrackers,
+            })
+          )
+          .catch(() => {
+            // Do not interrupt slip logging if email delivery is temporarily unavailable
+          });
+      }
+    }
 
     setSlipTargetId(null);
     setActiveTab('home');
@@ -878,6 +911,14 @@ export default function App() {
           <SlipScreen
             trackers={data.trackers}
             initialTrackerId={slipTargetId}
+            willSendEncouragementEmail={
+              Boolean(authUser) &&
+              resendConfigured &&
+              !data.congratsEmail.optedOut &&
+              isValidEmail(
+                data.congratsEmail.recipientEmail.trim() || authUser?.email || ''
+              )
+            }
             onSubmit={handleLogSlip}
             onCancel={() => setSlipTargetId(null)}
           />

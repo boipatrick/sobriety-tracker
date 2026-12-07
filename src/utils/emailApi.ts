@@ -116,3 +116,48 @@ export async function sendResendCongratsNow(
     sentDateKey: body.sentDateKey || '',
   };
 }
+
+export async function sendSlipEncouragementEmail(
+  idToken: string,
+  params: {
+    recipientEmail: string;
+    data: RecoveryData;
+    trackerName: string;
+    previousStreakDays: number;
+    totalPriorSoberDays: number;
+    trigger?: string;
+    note?: string;
+    otherTrackers: RecoveryData['trackers'];
+  }
+): Promise<void> {
+  const res = await fetch('/api/email/send-slip-encouragement', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${idToken}`,
+    },
+    body: JSON.stringify({
+      recipientEmail: params.recipientEmail.trim(),
+      userName: params.data.profile.name.trim(),
+      trackerName: params.trackerName,
+      previousStreakDays: params.previousStreakDays,
+      totalPriorSoberDays: params.totalPriorSoberDays,
+      trigger: params.trigger,
+      note: params.note,
+      timezoneOffsetMinutes: new Date().getTimezoneOffset(),
+      autoTrackerEnabled: params.data.autoTracker.enabled,
+      customNotes: params.data.customNotes.slice(0, 100),
+      otherTrackers: params.otherTrackers.slice(0, 25).map((t) => ({
+        id: t.id,
+        name: t.name,
+        startDateISO: t.startDateISO,
+        checkIns: t.checkIns.slice(-60),
+      })),
+    }),
+  });
+
+  if (!res.ok) {
+    const body = (await res.json().catch(() => ({}))) as { error?: string };
+    throw new Error(body.error || 'Could not send slip encouragement email.');
+  }
+}

@@ -320,6 +320,8 @@ async function processDueEmails(): Promise<{
     if (changed) {
       writeSchedules(schedules);
     }
+  } catch (err) {
+    console.error('Scheduled email check error:', err);
   } finally {
     isProcessingDueEmails = false;
   }
@@ -591,11 +593,6 @@ async function startServer() {
   app.post('/api/cron/send-emails', handleCronTrigger);
 
   if (process.env.NODE_ENV !== 'production') {
-    const { createServer: createViteServer } = await import('vite');
-    const vite = await createViteServer({
-      server: { middlewareMode: true, hmr: false, ws: false },
-      appType: 'spa',
-    });
     app.get('/@vite/client', (_req, res) => {
       res.type('application/javascript').send(`
 const sheetsMap = new Map();
@@ -643,7 +640,21 @@ export function injectQuery(url, queryToInject) {
 export class ErrorOverlay extends HTMLElement {}
 `);
     });
-    app.use(vite.middlewares);
+
+    const vitePromise = import('vite').then(({ createServer: createViteServer }) =>
+      createViteServer({
+        server: { middlewareMode: true, hmr: false, ws: false },
+        appType: 'spa',
+      })
+    );
+
+    app.use((req, res, next) => {
+      vitePromise
+        .then((vite) => {
+          vite.middlewares(req, res, next);
+        })
+        .catch(next);
+    });
   } else {
     const distDir = path.resolve(process.cwd(), 'dist');
     app.use(express.static(distDir));
@@ -664,4 +675,7 @@ export class ErrorOverlay extends HTMLElement {}
   }, 60_000);
 }
 
-void startServer();
+void startServer().catch((err) => {
+  console.error('Failed to start Daymark server:', err);
+  process.exit(1);
+});

@@ -27,6 +27,8 @@ jobs:
           USER_NAME: ${{ vars.USER_NAME }}
           TIMEZONE: ${{ vars.TIMEZONE }}
           TIMEZONE_OFFSET_MINUTES: ${{ vars.TIMEZONE_OFFSET_MINUTES }}
+          SCHEDULE_TIME: ${{ vars.SCHEDULE_TIME }}
+          AUTO_TRACKER_ENABLED: ${{ vars.AUTO_TRACKER_ENABLED }}
           TRACKERS_JSON: ${{ vars.TRACKERS_JSON }}
           CUSTOM_NOTES_JSON: ${{ vars.CUSTOM_NOTES_JSON }}
         run: node scripts/send-daily-email.ts

@@ -251,8 +251,20 @@ function docToRecoveryData(raw: Record<string, unknown>): RecoveryData | null {
   };
 }
 
+function extractUpdatedAtMs(raw: Record<string, unknown>): number {
+  const ts = raw.updatedAt as { toMillis?: () => number; seconds?: number } | undefined;
+  if (ts && typeof ts.toMillis === 'function') {
+    const ms = ts.toMillis();
+    return Number.isFinite(ms) ? ms : 0;
+  }
+  if (ts && typeof ts.seconds === 'number') {
+    return ts.seconds * 1000;
+  }
+  return 0;
+}
+
 export type FirestoreLoadResult =
-  | { status: 'ok'; data: RecoveryData | null }
+  | { status: 'ok'; data: RecoveryData | null; updatedAtMs: number }
   | { status: 'throttled' };
 
 export async function loadRecoveryFromFirestore(
@@ -261,10 +273,12 @@ export async function loadRecoveryFromFirestore(
   const path = `users/${uid}`;
   try {
     const snap = await getDoc(doc(db, 'users', uid));
-    if (!snap.exists()) return { status: 'ok', data: null };
+    if (!snap.exists()) return { status: 'ok', data: null, updatedAtMs: 0 };
+    const raw = snap.data() as Record<string, unknown>;
     return {
       status: 'ok',
-      data: docToRecoveryData(snap.data() as Record<string, unknown>),
+      data: docToRecoveryData(raw),
+      updatedAtMs: extractUpdatedAtMs(raw),
     };
   } catch (error) {
     if (isQuotaOrBackoffError(error)) {
@@ -355,16 +369,17 @@ export async function saveRecoveryToFirestore(
 
 export function subscribeRecoveryFromFirestore(
   uid: string,
-  onData: (data: RecoveryData) => void
+  onData: (data: RecoveryData, updatedAtMs: number) => void
 ) {
   const docRef = doc(db, 'users', uid);
   return onSnapshot(
     docRef,
     (snapshot) => {
       if (!snapshot.exists()) return;
-      const parsed = docToRecoveryData(snapshot.data() as Record<string, unknown>);
+      const raw = snapshot.data() as Record<string, unknown>;
+      const parsed = docToRecoveryData(raw);
       if (parsed) {
-        onData(parsed);
+        onData(parsed, extractUpdatedAtMs(raw));
       }
     },
     (error) => {

@@ -7,6 +7,17 @@ export interface EmailServiceStatus {
 export interface BackendScheduleStatus {
   synced: boolean;
   lastSentDateKey: string | null;
+  updatedAtISO?: string | null;
+  trackers?: Array<{
+    id: string;
+    name: string;
+    startDateISO: string;
+    checkIns: string[];
+  }>;
+  customNotes?: string[];
+  scheduleTime?: string;
+  autoTrackerEnabled?: boolean;
+  userName?: string;
 }
 
 export function isValidEmail(email: string): boolean {
@@ -91,6 +102,7 @@ export async function sendResendCongratsNow(
       recipientEmail: data.congratsEmail.recipientEmail.trim(),
       userName: data.profile.name.trim(),
       timezoneOffsetMinutes: new Date().getTimezoneOffset(),
+      scheduleTime: data.autoTracker.scheduleTime,
       autoTrackerEnabled: data.autoTracker.enabled,
       customNotes: data.customNotes.slice(0, 100),
       trackers: data.trackers.slice(0, 25).map((t) => ({
@@ -145,6 +157,7 @@ export async function sendSlipEncouragementEmail(
       trigger: params.trigger,
       note: params.note,
       timezoneOffsetMinutes: new Date().getTimezoneOffset(),
+      scheduleTime: params.data.autoTracker.scheduleTime,
       autoTrackerEnabled: params.data.autoTracker.enabled,
       customNotes: params.data.customNotes.slice(0, 100),
       otherTrackers: params.otherTrackers.slice(0, 25).map((t) => ({

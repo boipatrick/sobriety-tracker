@@ -328,6 +328,14 @@ export function computeAutoCheckInDates(
   const todayMidnight = new Date(now.getFullYear(), now.getMonth(), now.getDate());
   const includeToday = hasReachedAutoTime(scheduleTime, now);
 
+  const todayKey = getLocalDateKey(now);
+  const trackerStartKey = getLocalDateKey(trackerStart);
+  const trackerStartMinutes =
+    trackerStart.getHours() * 60 + trackerStart.getMinutes();
+  const startedAfterScheduleToday =
+    trackerStartKey === todayKey &&
+    trackerStartMinutes > parseScheduleMinutes(scheduleTime);
+
   const merged = new Set(existingCheckIns);
 
   while (cursor <= todayMidnight) {
@@ -336,7 +344,7 @@ export function computeAutoCheckInDates(
       cursor.getMonth() === todayMidnight.getMonth() &&
       cursor.getDate() === todayMidnight.getDate();
 
-    if (!isToday || includeToday) {
+    if (!isToday || (includeToday && !startedAfterScheduleToday)) {
       merged.add(getLocalDateKey(cursor));
     }
     cursor.setDate(cursor.getDate() + 1);

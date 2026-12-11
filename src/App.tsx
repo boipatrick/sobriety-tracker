@@ -45,7 +45,9 @@ import {
   applyThemeToDocument,
   createTrackerId,
   getLocalDateKey,
+  getLocalUpdatedAtMs,
   loadRecoveryData,
+  saveLocalUpdatedAtMs,
   saveRecoveryData,
 } from './utils/storage';
 
@@ -89,10 +91,22 @@ export default function App() {
   const knownDocExistsRef = useRef<boolean>(false);
   const firestoreBackoffUntilRef = useRef<number>(0);
   const firestoreBackoffMsRef = useRef<number>(60_000);
+  const hydratingFromRemoteRef = useRef<boolean>(false);
+  const prevSavedSigRef = useRef<string>(getCloudSyncSignature(data));
 
   useEffect(() => {
     applyThemeToDocument(data.theme);
     saveRecoveryData(data);
+    const nextSig = getCloudSyncSignature(data);
+    if (hydratingFromRemoteRef.current) {
+      hydratingFromRemoteRef.current = false;
+      prevSavedSigRef.current = nextSig;
+      return;
+    }
+    if (nextSig !== prevSavedSigRef.current) {
+      prevSavedSigRef.current = nextSig;
+      saveLocalUpdatedAtMs(Date.now());
+    }
   }, [data]);
 
   // Check whether Resend is configured on the backend
@@ -137,62 +151,160 @@ export default function App() {
           if (cancelled) return;
 
           const currentLocal = dataRef.current;
+          const localUpdatedMs = getLocalUpdatedAtMs();
+          const backendUpdatedMs = backendStatus.updatedAtISO
+            ? Date.parse(backendStatus.updatedAtISO) || 0
+            : 0;
+
+          const mergeWithBackendIfNewer = (
+            base: RecoveryData,
+            baseUpdatedMs: number
+          ): { data: RecoveryData; usedBackend: boolean } => {
+            if (
+              !backendStatus.synced ||
+              backendUpdatedMs <= baseUpdatedMs + 1000 ||
+              !Array.isArray(backendStatus.trackers) ||
+              backendStatus.trackers.length === 0
+            ) {
+              return { data: base, usedBackend: false };
+            }
+
+            const existingById = new Map(base.trackers.map((t) => [t.id, t]));
+            const mergedTrackers: QuitTracker[] = backendStatus.trackers.map((bt) => {
+              const prev = existingById.get(bt.id);
+              const combinedCheckIns = Array.from(
+                new Set([...(prev?.checkIns ?? []), ...bt.checkIns])
+              ).sort();
+              return {
+                id: bt.id,
+                name: bt.name,
+                startDateISO: bt.startDateISO,
+                checkIns: prev && prev.startDateISO !== bt.startDateISO ? bt.checkIns : combinedCheckIns,
+                bestStreakRecorded: prev?.bestStreakRecorded ?? 0,
+                priorSoberDays: prev?.priorSoberDays ?? 0,
+                acknowledgedMilestone: prev?.acknowledgedMilestone,
+              };
+            });
+
+            const nextActiveId =
+              base.activeTrackerId &&
+              mergedTrackers.some((t) => t.id === base.activeTrackerId)
+                ? base.activeTrackerId
+                : mergedTrackers[0]?.id ?? null;
+
+            return {
+              usedBackend: true,
+              data: {
+                ...base,
+                trackers: mergedTrackers,
+                activeTrackerId: nextActiveId,
+                customNotes:
+                  Array.isArray(backendStatus.customNotes) &&
+                  backendStatus.customNotes.length > 0
+                    ? backendStatus.customNotes
+                    : base.customNotes,
+                profile: {
+                  ...base.profile,
+                  name: backendStatus.userName || base.profile.name,
+                },
+                autoTracker: {
+                  ...base.autoTracker,
+                  scheduleTime:
+                    backendStatus.scheduleTime || base.autoTracker.scheduleTime,
+                  enabled:
+                    typeof backendStatus.autoTrackerEnabled === 'boolean'
+                      ? backendStatus.autoTrackerEnabled
+                      : base.autoTracker.enabled,
+                },
+              },
+            };
+          };
 
           if (loadResult.status === 'throttled') {
             firestoreBackoffUntilRef.current = Date.now() + firestoreBackoffMsRef.current;
+            const { data: recovered } = mergeWithBackendIfNewer(
+              currentLocal,
+              localUpdatedMs
+            );
             const mergedLocal: RecoveryData = {
-              ...currentLocal,
+              ...recovered,
               congratsEmail: {
-                ...currentLocal.congratsEmail,
+                ...recovered.congratsEmail,
                 recipientEmail:
-                  currentLocal.congratsEmail.recipientEmail || user.email || '',
+                  recovered.congratsEmail.recipientEmail || user.email || '',
                 lastSentDateKey:
                   backendStatus.lastSentDateKey ||
-                  currentLocal.congratsEmail.lastSentDateKey,
+                  recovered.congratsEmail.lastSentDateKey,
               },
             };
-            lastRemoteSigRef.current = getCloudSyncSignature(mergedLocal);
+            lastRemoteSigRef.current = null;
+            hydratingFromRemoteRef.current = true;
             setData(mergedLocal);
           } else if (loadResult.data && loadResult.data.trackers.length > 0) {
             knownDocExistsRef.current = true;
             const remoteData = loadResult.data;
+            const remoteUpdatedMs = loadResult.updatedAtMs;
+            const localIsNewer =
+              localUpdatedMs > remoteUpdatedMs + 1000 &&
+              currentLocal.trackers.length > 0;
+
+            const chosenBase = localIsNewer ? currentLocal : remoteData;
+            const chosenMs = localIsNewer ? localUpdatedMs : remoteUpdatedMs;
+            const { data: reconciled, usedBackend } = mergeWithBackendIfNewer(
+              chosenBase,
+              chosenMs
+            );
+
             const mergedLastSent =
               backendStatus.lastSentDateKey &&
-              (!remoteData.congratsEmail.lastSentDateKey ||
-                backendStatus.lastSentDateKey > remoteData.congratsEmail.lastSentDateKey)
+              (!reconciled.congratsEmail.lastSentDateKey ||
+                backendStatus.lastSentDateKey >
+                  reconciled.congratsEmail.lastSentDateKey)
                 ? backendStatus.lastSentDateKey
-                : remoteData.congratsEmail.lastSentDateKey;
+                : reconciled.congratsEmail.lastSentDateKey;
 
             const hydrated: RecoveryData = {
-              ...remoteData,
+              ...reconciled,
               activeTrackerId:
                 currentLocal.activeTrackerId &&
-                remoteData.trackers.some((t) => t.id === currentLocal.activeTrackerId)
+                reconciled.trackers.some((t) => t.id === currentLocal.activeTrackerId)
                   ? currentLocal.activeTrackerId
-                  : remoteData.activeTrackerId,
+                  : reconciled.activeTrackerId,
               congratsEmail: {
-                ...remoteData.congratsEmail,
+                ...reconciled.congratsEmail,
                 recipientEmail:
-                  remoteData.congratsEmail.recipientEmail || user.email || '',
+                  reconciled.congratsEmail.recipientEmail || user.email || '',
                 lastSentDateKey: mergedLastSent,
               },
             };
+
+            const remoteSig = getCloudSyncSignature(remoteData);
             lastSyncedPayloadRef.current = sanitizeRecoveryPayload(remoteData);
-            lastRemoteSigRef.current = getCloudSyncSignature(hydrated);
+            lastRemoteSigRef.current =
+              localIsNewer || usedBackend ? remoteSig : getCloudSyncSignature(hydrated);
+            if (!localIsNewer && !usedBackend) {
+              saveLocalUpdatedAtMs(remoteUpdatedMs || Date.now());
+              hydratingFromRemoteRef.current = true;
+            }
             setData(hydrated);
           } else {
+            const { data: recovered } = mergeWithBackendIfNewer(
+              currentLocal,
+              localUpdatedMs
+            );
             const mergedLocal: RecoveryData = {
-              ...currentLocal,
+              ...recovered,
               congratsEmail: {
-                ...currentLocal.congratsEmail,
+                ...recovered.congratsEmail,
                 recipientEmail:
-                  currentLocal.congratsEmail.recipientEmail || user.email || '',
+                  recovered.congratsEmail.recipientEmail || user.email || '',
                 lastSentDateKey:
                   backendStatus.lastSentDateKey ||
-                  currentLocal.congratsEmail.lastSentDateKey,
+                  recovered.congratsEmail.lastSentDateKey,
               },
             };
             lastRemoteSigRef.current = getCloudSyncSignature(mergedLocal);
+            hydratingFromRemoteRef.current = true;
             setData(mergedLocal);
             const saved = await saveRecoveryToFirestore(
               user.uid,
@@ -211,7 +323,7 @@ export default function App() {
 
           unsubscribeSnapshot = subscribeRecoveryFromFirestore(
             user.uid,
-            (snapshotData) => {
+            (snapshotData, snapshotUpdatedMs) => {
               knownDocExistsRef.current = true;
               const sig = getCloudSyncSignature(snapshotData);
               if (
@@ -221,8 +333,17 @@ export default function App() {
                 lastSyncedPayloadRef.current = sanitizeRecoveryPayload(snapshotData);
                 return;
               }
+              if (
+                snapshotUpdatedMs > 0 &&
+                getLocalUpdatedAtMs() > snapshotUpdatedMs + 1000 &&
+                dataRef.current.trackers.length > 0
+              ) {
+                return;
+              }
               lastSyncedPayloadRef.current = sanitizeRecoveryPayload(snapshotData);
               lastRemoteSigRef.current = sig;
+              saveLocalUpdatedAtMs(snapshotUpdatedMs || Date.now());
+              hydratingFromRemoteRef.current = true;
               setData((prev) => ({
                 ...snapshotData,
                 activeTrackerId:

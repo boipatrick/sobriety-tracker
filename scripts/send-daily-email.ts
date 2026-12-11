@@ -125,26 +125,38 @@ interface TrackerConfig {
   name: string;
   startDate?: string;
   startDateISO?: string;
+  checkIns?: string[];
+}
+
+function parseScheduleMinutes(scheduleTime: string | undefined): number {
+  const match = /^([01]\d|2[0-3]):([0-5]\d)$/.exec((scheduleTime || '').trim());
+  if (!match) return 20 * 60;
+  return Number(match[1]) * 60 + Number(match[2]);
 }
 
 function getLocalDateParts(
   nowUtc: Date,
   timeZone: string | undefined,
   offsetMinutes: number
-): { year: number; month: number; day: number; dateKey: string } {
+): { year: number; month: number; day: number; minutesOfDay: number; dateKey: string } {
   if (timeZone) {
     const formatter = new Intl.DateTimeFormat('en-US', {
       timeZone,
       year: 'numeric',
       month: '2-digit',
       day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+      hourCycle: 'h23',
     });
     const parts = formatter.formatToParts(nowUtc);
     const year = Number(parts.find((p) => p.type === 'year')?.value);
     const month = Number(parts.find((p) => p.type === 'month')?.value) - 1;
     const day = Number(parts.find((p) => p.type === 'day')?.value);
+    const hour = Number(parts.find((p) => p.type === 'hour')?.value) % 24;
+    const minute = Number(parts.find((p) => p.type === 'minute')?.value);
     const dateKey = `${year}-${String(month + 1).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
-    return { year, month, day, dateKey };
+    return { year, month, day, minutesOfDay: hour * 60 + minute, dateKey };
   }
 
   const safeOffset = Number.isFinite(offsetMinutes)
@@ -154,8 +166,10 @@ function getLocalDateParts(
   const year = shifted.getUTCFullYear();
   const month = shifted.getUTCMonth();
   const day = shifted.getUTCDate();
+  const hours = shifted.getUTCHours();
+  const minutes = shifted.getUTCMinutes();
   const dateKey = `${year}-${String(month + 1).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
-  return { year, month, day, dateKey };
+  return { year, month, day, minutesOfDay: hours * 60 + minutes, dateKey };
 }
 
 function parseStartYMD(
@@ -179,19 +193,46 @@ function parseStartYMD(
 
 function getTrackerDayCount(
   tracker: TrackerConfig,
-  localToday: { year: number; month: number; day: number },
+  nowUtc: Date,
+  localToday: { year: number; month: number; day: number; minutesOfDay: number; dateKey: string },
   timeZone: string | undefined,
-  offsetMinutes: number
+  offsetMinutes: number,
+  autoTrackerEnabled: boolean,
+  scheduleMinutes: number
 ): number {
   const start = parseStartYMD(tracker, timeZone, offsetMinutes);
   if (!start) return 0;
+
+  if (tracker.startDateISO) {
+    const parsedStart = new Date(tracker.startDateISO);
+    if (!Number.isNaN(parsedStart.getTime()) && nowUtc.getTime() < parsedStart.getTime()) {
+      return 0;
+    }
+  }
 
   const startDayUTC = Date.UTC(start.year, start.month, start.day);
   const endDayUTC = Date.UTC(localToday.year, localToday.month, localToday.day);
   const calendarDaysElapsed = Math.round((endDayUTC - startDayUTC) / 86_400_000);
   if (calendarDaysElapsed < 0) return 0;
 
-  return calendarDaysElapsed + 1;
+  const scheduleMinutesForStart = scheduleMinutes;
+  const startMinutes =
+    tracker.startDateISO && !Number.isNaN(new Date(tracker.startDateISO).getTime())
+      ? getLocalDateParts(new Date(tracker.startDateISO), timeZone, offsetMinutes)
+          .minutesOfDay
+      : 0;
+  const startedAfterScheduleToday =
+    calendarDaysElapsed === 0 && startMinutes > scheduleMinutesForStart;
+
+  const reachedAutoTime =
+    autoTrackerEnabled &&
+    localToday.minutesOfDay >= scheduleMinutes &&
+    !startedAfterScheduleToday;
+  const checkedInToday =
+    reachedAutoTime ||
+    (Array.isArray(tracker.checkIns) && tracker.checkIns.includes(localToday.dateKey));
+
+  return Math.max(0, calendarDaysElapsed + (checkedInToday ? 1 : 0));
 }
 
 function parseJsonArray<T>(raw: string | undefined, fallback: T[]): T[] {
@@ -212,6 +253,9 @@ async function main() {
   const userName = process.env.USER_NAME?.trim() || '';
   const timeZone = process.env.TIMEZONE?.trim() || undefined;
   const offsetMinutes = Number(process.env.TIMEZONE_OFFSET_MINUTES ?? '0');
+  const autoTrackerEnabled =
+    (process.env.AUTO_TRACKER_ENABLED ?? 'true').trim().toLowerCase() !== 'false';
+  const scheduleMinutes = parseScheduleMinutes(process.env.SCHEDULE_TIME);
 
   if (!apiKey) {
     throw new Error('Missing RESEND_API_KEY secret.');
@@ -241,14 +285,30 @@ async function main() {
 
   const greetingName = userName ? `Hi ${userName},` : 'Hi,';
   const summaryLines = trackers.map((tracker) => {
-    const days = getTrackerDayCount(tracker, local, timeZone, offsetMinutes);
+    const days = getTrackerDayCount(
+      tracker,
+      nowUtc,
+      local,
+      timeZone,
+      offsetMinutes,
+      autoTrackerEnabled,
+      scheduleMinutes
+    );
     const dayWord = days === 1 ? 'day' : 'days';
     return `- ${tracker.name.trim()}: ${days} ${dayWord} of abstinence`;
   });
 
   const leadTracker = trackers[0];
   const leadDays = leadTracker
-    ? getTrackerDayCount(leadTracker, local, timeZone, offsetMinutes)
+    ? getTrackerDayCount(
+        leadTracker,
+        nowUtc,
+        local,
+        timeZone,
+        offsetMinutes,
+        autoTrackerEnabled,
+        scheduleMinutes
+      )
     : 0;
 
   const subject = leadTracker

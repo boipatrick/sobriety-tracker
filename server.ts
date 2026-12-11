@@ -85,7 +85,8 @@ function getTrackerDayCount(
   tracker: SyncedTracker,
   nowUtc: Date,
   timezoneOffsetMinutes: number,
-  autoTrackerEnabled: boolean
+  autoTrackerEnabled: boolean,
+  scheduleTime: string
 ): number {
   const start = new Date(tracker.startDateISO);
   if (Number.isNaN(start.getTime())) return 0;
@@ -100,8 +101,16 @@ function getTrackerDayCount(
   if (calendarDaysElapsed < 0) return 0;
   if (calendarDaysElapsed === 0 && nowUtc.getTime() < start.getTime()) return 0;
 
+  const scheduleMinutes = parseScheduleMinutes(scheduleTime);
+  const startedAfterScheduleToday =
+    calendarDaysElapsed === 0 && localStart.minutesOfDay > scheduleMinutes;
+
+  const reachedAutoTime =
+    autoTrackerEnabled &&
+    localNow.minutesOfDay >= scheduleMinutes &&
+    !startedAfterScheduleToday;
   const isCheckedToday =
-    autoTrackerEnabled || tracker.checkIns.includes(localNow.dateKey);
+    reachedAutoTime || tracker.checkIns.includes(localNow.dateKey);
   return Math.max(0, calendarDaysElapsed + (isCheckedToday ? 1 : 0));
 }
 
@@ -121,7 +130,12 @@ function getDailyNoteForLocalParts(
 function buildCongratsEmailContent(
   record: Pick<
     SyncedScheduleRecord,
-    'userName' | 'trackers' | 'customNotes' | 'timezoneOffsetMinutes' | 'autoTrackerEnabled'
+    | 'userName'
+    | 'trackers'
+    | 'customNotes'
+    | 'timezoneOffsetMinutes'
+    | 'autoTrackerEnabled'
+    | 'scheduleTime'
   >,
   nowUtc: Date = new Date()
 ) {
@@ -135,7 +149,8 @@ function buildCongratsEmailContent(
       tracker,
       nowUtc,
       record.timezoneOffsetMinutes,
-      record.autoTrackerEnabled
+      record.autoTrackerEnabled,
+      record.scheduleTime
     );
     const dayWord = days === 1 ? 'day' : 'days';
     return `- ${tracker.name}: ${days} ${dayWord} of abstinence`;
@@ -147,7 +162,8 @@ function buildCongratsEmailContent(
         leadTracker,
         nowUtc,
         record.timezoneOffsetMinutes,
-        record.autoTrackerEnabled
+        record.autoTrackerEnabled,
+        record.scheduleTime
       )
     : 0;
 
@@ -208,6 +224,7 @@ function buildSlipEncouragementContent(params: {
   customNotes: string[];
   timezoneOffsetMinutes: number;
   autoTrackerEnabled: boolean;
+  scheduleTime: string;
 }) {
   const nowUtc = new Date();
   const local = getUserLocalParts(nowUtc, params.timezoneOffsetMinutes);
@@ -240,7 +257,8 @@ function buildSlipEncouragementContent(params: {
       t,
       nowUtc,
       params.timezoneOffsetMinutes,
-      params.autoTrackerEnabled
+      params.autoTrackerEnabled,
+      params.scheduleTime
     );
     const word = days === 1 ? 'day' : 'days';
     return `- ${t.name}: ${days} ${word} still going`;
@@ -292,6 +310,94 @@ function writeSchedules(schedules: Record<string, SyncedScheduleRecord>): void {
   const tempFile = `${SCHEDULES_FILE}.${process.pid}.tmp`;
   fs.writeFileSync(tempFile, JSON.stringify(schedules, null, 2), 'utf8');
   fs.renameSync(tempFile, SCHEDULES_FILE);
+}
+
+const lastGitHubSyncHashByUid = new Map<string, string>();
+
+async function upsertGitHubVariable(
+  repo: string,
+  token: string,
+  name: string,
+  value: string
+): Promise<void> {
+  const headers = {
+    Authorization: `Bearer ${token}`,
+    Accept: 'application/vnd.github+json',
+    'Content-Type': 'application/json',
+    'X-GitHub-Api-Version': '2022-11-28',
+  };
+  const patchRes = await fetch(
+    `https://api.github.com/repos/${repo}/actions/variables/${encodeURIComponent(name)}`,
+    {
+      method: 'PATCH',
+      headers,
+      body: JSON.stringify({ name, value }),
+    }
+  );
+  if (patchRes.status === 404) {
+    const postRes = await fetch(`https://api.github.com/repos/${repo}/actions/variables`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ name, value }),
+    });
+    if (!postRes.ok) {
+      throw new Error(`GitHub variable create failed (${postRes.status})`);
+    }
+    return;
+  }
+  if (!patchRes.ok) {
+    throw new Error(`GitHub variable update failed (${patchRes.status})`);
+  }
+}
+
+async function syncGitHubVariables(record: SyncedScheduleRecord): Promise<void> {
+  const token = process.env.GITHUB_TOKEN?.trim();
+  const repo = process.env.GITHUB_REPO?.trim();
+  if (!token || !repo || !/^[a-zA-Z0-9._-]+\/[a-zA-Z0-9._-]+$/.test(repo)) {
+    return;
+  }
+
+  const trackersPayload = record.trackers.map((t) => {
+    const parsed = new Date(t.startDateISO);
+    const localDate = Number.isNaN(parsed.getTime())
+      ? undefined
+      : getUserLocalParts(parsed, record.timezoneOffsetMinutes).dateKey;
+    return {
+      name: t.name,
+      ...(localDate ? { startDate: localDate } : {}),
+      startDateISO: t.startDateISO,
+      checkIns: t.checkIns.slice(-14),
+    };
+  });
+
+  const varsToSync: Record<string, string> = {
+    USER_NAME: record.userName,
+    TIMEZONE_OFFSET_MINUTES: String(record.timezoneOffsetMinutes),
+    SCHEDULE_TIME: record.scheduleTime,
+    AUTO_TRACKER_ENABLED: String(record.autoTrackerEnabled),
+    TRACKERS_JSON: JSON.stringify(trackersPayload),
+    CUSTOM_NOTES_JSON: JSON.stringify(record.customNotes),
+  };
+
+  const hash = JSON.stringify(varsToSync);
+  if (lastGitHubSyncHashByUid.get(record.uid) === hash) {
+    return;
+  }
+  lastGitHubSyncHashByUid.set(record.uid, hash);
+
+  try {
+    await Promise.all(
+      Object.entries(varsToSync).map(([name, value]) =>
+        upsertGitHubVariable(repo, token, name, value)
+      )
+    );
+  } catch (err) {
+    lastGitHubSyncHashByUid.delete(record.uid);
+    console.error(
+      'GitHub variable sync skipped:',
+      err instanceof Error ? err.message : String(err)
+    );
+  }
 }
 
 async function sendViaResend(params: {
@@ -515,6 +621,12 @@ async function startServer() {
     res.json({
       synced: Boolean(record),
       lastSentDateKey: record?.lastSentDateKey ?? null,
+      updatedAtISO: record?.updatedAtISO ?? null,
+      trackers: record?.trackers ?? [],
+      customNotes: record?.customNotes ?? [],
+      scheduleTime: record?.scheduleTime ?? null,
+      autoTrackerEnabled: record?.autoTrackerEnabled ?? null,
+      userName: record?.userName ?? null,
     });
   });
 
@@ -579,6 +691,7 @@ async function startServer() {
 
     schedules[uid] = nextRecord;
     writeSchedules(schedules);
+    void syncGitHubVariables(nextRecord);
 
     res.json({
       synced: true,
@@ -613,9 +726,18 @@ async function startServer() {
           ? Math.max(-840, Math.min(840, Math.trunc(body.timezoneOffsetMinutes)))
           : 0;
 
+      const scheduleTime = isValidScheduleTime(body.scheduleTime)
+        ? body.scheduleTime
+        : '20:00';
+
       const recordDraft: Pick<
         SyncedScheduleRecord,
-        'userName' | 'trackers' | 'customNotes' | 'timezoneOffsetMinutes' | 'autoTrackerEnabled'
+        | 'userName'
+        | 'trackers'
+        | 'customNotes'
+        | 'timezoneOffsetMinutes'
+        | 'autoTrackerEnabled'
+        | 'scheduleTime'
       > = {
         userName:
           typeof body.userName === 'string' ? body.userName.trim().slice(0, 32) : '',
@@ -623,6 +745,7 @@ async function startServer() {
         customNotes: sanitizeNotes(body.customNotes),
         timezoneOffsetMinutes,
         autoTrackerEnabled: Boolean(body.autoTrackerEnabled),
+        scheduleTime,
       };
 
       const nowUtc = new Date();
@@ -725,6 +848,9 @@ async function startServer() {
         customNotes: sanitizeNotes(body.customNotes),
         timezoneOffsetMinutes,
         autoTrackerEnabled: Boolean(body.autoTrackerEnabled),
+        scheduleTime: isValidScheduleTime(body.scheduleTime)
+          ? body.scheduleTime
+          : '20:00',
       });
 
       try {

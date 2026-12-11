@@ -9,6 +9,7 @@ import type {
 } from '../types/recovery';
 
 const STORAGE_KEY = 'daymark_data';
+const UPDATED_AT_KEY = 'daymark_updated_at';
 
 const DEFAULT_PROFILE: UserProfile = {
   name: '',
@@ -221,6 +222,24 @@ export function loadRecoveryData(): RecoveryData {
 export function saveRecoveryData(data: RecoveryData): void {
   try {
     localStorage.setItem(STORAGE_KEY, JSON.stringify(data));
+  } catch {
+    // Ignore storage quota errors gracefully
+  }
+}
+
+export function getLocalUpdatedAtMs(): number {
+  try {
+    const raw = localStorage.getItem(UPDATED_AT_KEY);
+    const parsed = raw ? Number(raw) : 0;
+    return Number.isFinite(parsed) && parsed > 0 ? parsed : 0;
+  } catch {
+    return 0;
+  }
+}
+
+export function saveLocalUpdatedAtMs(timestampMs: number): void {
+  try {
+    localStorage.setItem(UPDATED_AT_KEY, String(Math.max(0, Math.trunc(timestampMs))));
   } catch {
     // Ignore storage quota errors gracefully
   }
